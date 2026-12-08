@@ -159,6 +159,60 @@ describe('POST /api/student-exams/attempt/:attemptId/submit', () => {
   });
 });
 
+describe('student exam eligibility', () => {
+  function createExam(overrides = {}) {
+    return MockBoardExam.create({
+      name: 'Scoped exam', program: prog._id, department: dept._id, questions: [],
+      startDateTime: pastDate(1), endDateTime: futureDate(1), status: 'ongoing',
+      createdBy: deanUser._id, ...overrides,
+    });
+  }
+
+  const start = (exam, token = studentToken) => request(app)
+    .post(`/api/student-exams/${exam._id}/start`).set('Authorization', `Bearer ${token}`);
+
+  it('starts and resumes a same-program student exam, including a legacy exam without an audience', async () => {
+    const exam = await createExam();
+    await MockBoardExam.collection.updateOne({ _id: exam._id }, { $unset: { targetAudience: 1 } });
+    const first = await start(exam);
+    expect(first.status).toBe(200);
+    const resumed = await start(exam);
+    expect(resumed.status).toBe(200);
+    expect(resumed.body.attemptId).toBe(first.body.attemptId);
+    expect(await StudentExamAttempt.countDocuments({ exam: exam._id })).toBe(1);
+  });
+
+  it.each(['different program', 'alumni exam', 'alumni account'])(
+    'denies starting, resuming, progress and submit for a %s',
+    async (mismatch) => {
+      const overrides = {};
+      let learner = { user: studentUser, token: studentToken };
+      if (mismatch === 'different program') {
+        const otherProgram = await Program.create({ name: 'Mathematics', code: 'MATH', department: dept._id });
+        overrides.program = otherProgram._id;
+      } else if (mismatch === 'alumni exam') {
+        overrides.targetAudience = 'alumni';
+      } else {
+        learner = await createUserAndToken({ role: 'alumni', program: prog._id, department: dept._id });
+      }
+
+      const exam = await createExam(overrides);
+      expect((await start(exam, learner.token)).status).toBe(403);
+      expect(await StudentExamAttempt.exists({ exam: exam._id })).toBeNull();
+
+      const historicalAttempt = await StudentExamAttempt.create({ exam: exam._id, student: learner.user._id });
+      expect((await start(exam, learner.token)).status).toBe(403);
+      const attemptUrl = `/api/student-exams/attempt/${historicalAttempt._id}`;
+      const auth = `Bearer ${learner.token}`;
+      expect((await request(app).patch(`${attemptUrl}/progress`).set('Authorization', auth).send({})).status).toBe(403);
+      expect((await request(app).post(`${attemptUrl}/submit`).set('Authorization', auth).send({})).status).toBe(403);
+      const saved = await StudentExamAttempt.findById(historicalAttempt._id);
+      expect(saved.status).toBe('in_progress');
+      expect(saved.updatedAt).toEqual(historicalAttempt.updatedAt);
+    }
+  );
+});
+
 describe('an exam taken with points, question timers and one-way navigation', () => {
   let tag, q1, q2, q3;
 

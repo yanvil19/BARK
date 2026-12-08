@@ -185,6 +185,15 @@ const lockQuestion = async (req, res) => {
   try {
     const questionId = req.params.id;
     const userId = req.user._id;
+    const questionScope = { _id: questionId };
+
+    if (req.user.role === 'program_chair') {
+      if (!req.user.program) return res.status(403).json({ message: 'No program assigned.' });
+      questionScope.program = req.user.program;
+      if (!await Question.exists(questionScope)) {
+        return res.status(404).json({ message: 'Question not found' });
+      }
+    }
 
     // One-lock-per-user: release any previous lock this user holds
     await Question.updateMany(
@@ -198,7 +207,7 @@ const lockQuestion = async (req, res) => {
     // Try to acquire lock: succeed if no reviewer, same reviewer, or stale lock
     const updated = await Question.findOneAndUpdate(
       {
-        _id: questionId,
+        ...questionScope,
         $or: [
           { currentReviewer: null },
           { currentReviewer: userId },
@@ -214,7 +223,7 @@ const lockQuestion = async (req, res) => {
     }
 
     // Lock held by someone else — return 423 with details
-    const question = await Question.findById(questionId).populate('currentReviewer', 'name role');
+    const question = await Question.findOne(questionScope).populate('currentReviewer', 'name role');
     if (!question) return res.status(404).json({ message: 'Question not found' });
 
     const elapsed = Math.round((now - question.reviewStartedAt) / 60000);

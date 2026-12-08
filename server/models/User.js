@@ -1,6 +1,21 @@
 const mongoose = require('mongoose');
 const bcrypt = require('bcrypt');
 
+const passwordOtpSchema = new mongoose.Schema({
+  hash: { type: String, required: true },
+  purpose: { type: String, enum: ['reset', 'change'], required: true },
+  expiresAt: { type: Date, required: true },
+  attempts: { type: Number, default: 0 },
+});
+
+function omitPasswordOtp(_doc, user) {
+  delete user.passwordOtp;
+  delete user.passwordResetOTP;
+  delete user.passwordResetOTPExpiry;
+  delete user.passwordResetOTPAttempts;
+  return user;
+}
+
 const userSchema = new mongoose.Schema(
   {
     name: {
@@ -80,18 +95,11 @@ const userSchema = new mongoose.Schema(
       default: null,
       trim: true,
     },
-    passwordResetOTP: {
-      type: String,
-      default: null,
-    },
-    passwordResetOTPExpiry: {
-      type: Date,
-      default: null,
-    },
-    passwordResetOTPAttempts: {
-      type: Number,
-      default: 0,
-    },
+    passwordOtp: { type: passwordOtpSchema, select: false },
+    // Hide legacy fields on existing accounts until they are cleared on reissue.
+    passwordResetOTP: { type: String, select: false },
+    passwordResetOTPExpiry: { type: Date, select: false },
+    passwordResetOTPAttempts: { type: Number, select: false },
     lastEmailChange: {
       type: Date,
       default: null,
@@ -149,7 +157,11 @@ const userSchema = new mongoose.Schema(
       },
     },
   },
-  { timestamps: true }
+  {
+    timestamps: true,
+    toJSON: { transform: omitPasswordOtp },
+    toObject: { transform: omitPasswordOtp },
+  }
 );
 
 // Hash password before saving

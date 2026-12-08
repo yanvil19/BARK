@@ -54,6 +54,16 @@ function shuffleQuestionsGroupAware(questions) {
 
 const PROGRESS_LOG_THRESHOLDS = [25, 50, 75];
 
+function isStudentExamTaker(user) {
+  return user.role === 'student' && user.userType !== 'alumni' && Boolean(user.program);
+}
+
+function canTakeStudentExam(user, exam) {
+  return isStudentExamTaker(user)
+    && String(exam.program) === String(user.program)
+    && (exam.targetAudience || 'student') === 'student';
+}
+
 async function advanceExamStatuses(query = {}) {
   const now = new Date();
 
@@ -129,6 +139,8 @@ async function autoSubmitIfExpired(attempt) {
 
 async function getAvailableExams(req, res) {
   try {
+    if (!isStudentExamTaker(req.user)) return res.json({ exams: [] });
+
     const now = new Date();
     await advanceExamStatuses({ program: req.user.program });
 
@@ -136,7 +148,7 @@ async function getAvailableExams(req, res) {
       program: req.user.program,
       status: { $in: ['published', 'ongoing'] },
       endDateTime: { $gt: now },
-      targetAudience: { $ne: 'alumni' },
+      targetAudience: { $in: ['student', null] },
     })
       .select('name startDateTime endDateTime status program subjectTags questions publishedBy publishedAt createdBy createdAt')
       .populate('program', 'name code')
@@ -185,20 +197,28 @@ async function getAvailableExams(req, res) {
 async function startExam(req, res) {
   try {
     const examId = req.params.id;
-    const exam = await MockBoardExam.findById(examId).populate({
-      path: 'questions',
-      select: 'description images answers tag groupId groupOrder groupContext groupContextImages',
-    });
+    const exam = await MockBoardExam.findById(examId).select('program targetAudience');
 
     if (!exam) return res.status(404).json({ message: 'Exam not found' });
+    if (!canTakeStudentExam(req.user, exam)) {
+      return res.status(403).json({ message: 'You are not eligible for this exam.' });
+    }
 
     const now = new Date();
 
-    await advanceExamStatuses({ _id: exam._id });
+    await advanceExamStatuses({
+      _id: exam._id,
+      program: req.user.program,
+      targetAudience: { $in: ['student', null] },
+    });
     const currentExam = await MockBoardExam.findById(examId).populate({
       path: 'questions',
       select: 'description images answers tag groupId groupOrder groupContext groupContextImages',
     });
+    if (!currentExam) return res.status(404).json({ message: 'Exam not found' });
+    if (!canTakeStudentExam(req.user, currentExam)) {
+      return res.status(403).json({ message: 'You are not eligible for this exam.' });
+    }
 
     if (now < currentExam.startDateTime) {
       return res.status(403).json({
@@ -215,11 +235,6 @@ async function startExam(req, res) {
 
     if (currentExam.status !== 'ongoing') {
       return res.status(403).json({ message: 'This exam is not open for answering yet.' });
-    }
-
-    // Block students from accessing alumni-only exams
-    if ((currentExam.targetAudience || 'student') === 'alumni') {
-      return res.status(403).json({ message: 'This exam is for alumni only.' });
     }
 
     let attempt = await StudentExamAttempt.findOne({
@@ -342,6 +357,10 @@ async function saveProgress(req, res) {
     }
 
     const exam = await MockBoardExam.findById(attempt.exam);
+    if (!exam) return res.status(404).json({ message: 'Exam not found' });
+    if (!canTakeStudentExam(req.user, exam)) {
+      return res.status(403).json({ message: 'You are not eligible for this exam.' });
+    }
     const now = new Date();
 
     if (now >= exam.endDateTime) {
@@ -376,11 +395,16 @@ async function submitExam(req, res) {
       return res.status(403).json({ message: 'Unauthorized' });
     }
 
+    const exam = await MockBoardExam.findById(attempt.exam);
+    if (!exam) return res.status(404).json({ message: 'Exam not found' });
+    if (!canTakeStudentExam(req.user, exam)) {
+      return res.status(403).json({ message: 'You are not eligible for this exam.' });
+    }
+
     if (attempt.status !== 'in_progress') {
       return res.status(400).json({ message: 'Exam already submitted' });
     }
 
-    const exam = await MockBoardExam.findById(attempt.exam);
     const now = new Date();
     const GRACE_PERIOD_MS = 30000;
 

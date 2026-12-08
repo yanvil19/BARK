@@ -16,6 +16,14 @@ const {
 } = require('../services/examResultsReport');
 const { markResultsSeen, newResultExamIds } = require('../services/examResultNews');
 
+function getResultExamScope(user, examId) {
+  const scope = { _id: examId, department: user.department };
+  if (user.role === 'program_chair') {
+    scope.program = { $in: user.program ? [user.program] : [] };
+  }
+  return scope;
+}
+
 // Everyone who may take the exam: the active students (or alumni) of its program, the
 // same people the results count as eligible. A program chair only sees their program's
 async function findEligibleLearners(exam, role, user) {
@@ -170,10 +178,8 @@ exports.listExamsWithStatus = async (req, res) => {
  */
 exports.getResult = async (req, res) => {
   try {
-    const exam = await MockBoardExam.findOne({
-      _id: req.params.examId,
-      department: req.user.department,
-    }).populate('questions');
+    const exam = await MockBoardExam.findOne(getResultExamScope(req.user, req.params.examId))
+      .populate('questions');
 
     if (!exam) {
       return res.status(403).json({ message: 'Forbidden or exam not found' });
@@ -209,11 +215,7 @@ exports.computeResults = async (req, res) => {
     const { examId } = req.params;
     const { passingThreshold = 70 } = req.body || {};
 
-    // 1. EXAM & DEPARTMENT CHECK
-    const exam = await MockBoardExam.findOne({
-      _id: examId,
-      department: req.user.department
-    }).populate('questions');
+    const exam = await MockBoardExam.findOne(getResultExamScope(req.user, examId)).populate('questions');
 
     if (!exam) {
       return res.status(403).json({ message: 'Forbidden — exam not in your department' });
@@ -268,6 +270,11 @@ exports.markSeen = async (req, res) => {
  */
 exports.deleteResult = async (req, res) => {
   try {
+    if (req.user.role === 'program_chair' &&
+        !await MockBoardExam.exists(getResultExamScope(req.user, req.params.examId))) {
+      return res.status(403).json({ message: 'Forbidden or not found' });
+    }
+
     const result = await MockExamResult.findOne({ 
       examId: req.params.examId,
       department: req.user.department 

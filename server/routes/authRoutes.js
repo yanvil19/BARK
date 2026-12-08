@@ -1,5 +1,4 @@
 const express = require('express');
-const crypto = require('node:crypto');
 const { loginIpRateLimiter } = require('../middleware/loginIpRateLimit');
 const { forgotPasswordIpLimiter, forgotPasswordEmailLimiter } = require('../middleware/forgotPasswordRateLimit');
 const {
@@ -30,6 +29,7 @@ const {
 const User = require('../models/User');
 const { sendEmail } = require('../utils/emailService');
 const { passwordResetTemplate } = require('../emails/templates/passwordResetTemplate');
+const { issuePasswordOtp, setPasswordWithOtp } = require('../services/passwordOtpService');
 const { protect, authorizeRoles } = require('../middleware/authMiddleware');
 
 const router = express.Router();
@@ -70,12 +70,7 @@ router.post('/forgot-password', forgotPasswordIpLimiter, forgotPasswordEmailLimi
       return res.status(200).json(genericMessage);
     }
 
-    const otp = String(crypto.randomInt(0, 1_000_000)).padStart(6, '0');
-    user.passwordResetOTP = otp;
-    user.passwordResetOTPExpiry = new Date(Date.now() + 10 * 60 * 1000);
-    user.passwordResetOTPAttempts = 0;
-    await user.save();
-
+    const otp = await issuePasswordOtp(user, 'reset');
     const { subject, html } = passwordResetTemplate(otp);
     await sendEmail({ to: user.email, subject, html, user });
 
@@ -106,30 +101,13 @@ router.post('/reset-password', async (req, res) => {
       return res.status(400).json({ message: 'Password must be at least 8 characters' });
     }
 
-    const user = await User.findOne({ email });
+    const user = await User.findOne({ email }).select('+passwordOtp');
     if (!user) {
       return res.status(400).json({ message: 'Invalid OTP.' });
     }
 
-    if ((user.passwordResetOTPAttempts || 0) >= 3) {
-      return res.status(400).json({ message: 'Too many attempts. Please request a new code.' });
-    }
-
-    if (!user.passwordResetOTP || user.passwordResetOTP !== otp) {
-      user.passwordResetOTPAttempts = (user.passwordResetOTPAttempts || 0) + 1;
-      await user.save();
-      return res.status(400).json({ message: 'Invalid OTP.' });
-    }
-
-    if (!user.passwordResetOTPExpiry || Date.now() > new Date(user.passwordResetOTPExpiry).getTime()) {
-      return res.status(400).json({ message: 'OTP has expired. Please request a new code.' });
-    }
-
-    user.password = newPassword;
-    user.passwordResetOTP = null;
-    user.passwordResetOTPExpiry = null;
-    user.passwordResetOTPAttempts = 0;
-    await user.save();
+    const otpError = await setPasswordWithOtp(user, 'reset', otp, newPassword);
+    if (otpError) return res.status(400).json({ message: otpError });
 
     return res.status(200).json({ message: 'Password reset successful.' });
   } catch (error) {

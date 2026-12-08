@@ -10,6 +10,7 @@ const Program = require('../models/Program');
 const { validateStudentId, validateAlumniId } = require('../utils/idFormats');
 const { logAudit } = require('../utils/auditLogger');
 const { sendEmail } = require('../utils/emailService');
+const { issuePasswordOtp, setPasswordWithOtp } = require('../services/passwordOtpService');
 const { welcomeCredentialsHtml } = require('../emails/templates/welcomeCredentialsTemplate');
 const { recordFailedLogin, recordSuccessfulLogin } = require('../middleware/loginIpRateLimit');
 const StudentExamAttempt = require('../models/StudentExamAttempt');
@@ -256,8 +257,7 @@ async function resolveBulkRegistrationScope(req, payload) {
 // Cookie options for the auth token
 // httpOnly: JS cannot read this cookie at all (XSS mitigation)
 // secure: only sent over HTTPS (browsers exempt localhost, so dev works fine)
-// sameSite: 'none' allows the Render-hosted frontend and backend on different
-// subdomains to share this secure, httpOnly auth cookie.
+// sameSite: 'none' allows the browser to send this auth cookie on cross-site API requests.
 // maxAge: matches the 1d JWT expiry
 const AUTH_COOKIE_NAME = 'nu_board_token';
 const AUTH_COOKIE_OPTIONS = {
@@ -514,7 +514,7 @@ const getMe = async (req, res) => {
   }
 };
 
-// @desc    Update current user's email and/or password (no OTP in this scaffold)
+// @desc    Update the current user's password with a change-password OTP
 // @route   PATCH /api/auth/update-credentials
 // @access  Private
 const updateCredentials = async (req, res) => {
@@ -534,7 +534,7 @@ const updateCredentials = async (req, res) => {
 
     const passwordCooldownDays = Math.max(Number(settings.passwordCooldownDays) || 0, 0);
 
-    const user = await User.findById(req.user.id);
+    const user = await User.findById(req.user.id).select('+passwordOtp');
     if (!user) {
       return res.status(404).json({ message: 'User not found' });
     }
@@ -571,30 +571,12 @@ const updateCredentials = async (req, res) => {
         return res.status(401).json({ message: 'Current password is incorrect' });
       }
 
-      if ((user.passwordResetOTPAttempts || 0) >= 3) {
-        return res.status(400).json({ message: 'Too many attempts. Please request a new OTP.' });
-      }
-
-      if (!user.passwordResetOTP || user.passwordResetOTP !== String(otp).trim()) {
-        user.passwordResetOTPAttempts = (user.passwordResetOTPAttempts || 0) + 1;
-        await user.save();
-        return res.status(400).json({ message: 'Invalid OTP' });
-      }
-
-      if (!user.passwordResetOTPExpiry || nowMs > new Date(user.passwordResetOTPExpiry).getTime()) {
-        return res.status(400).json({ message: 'OTP has expired. Please request a new code.' });
-      }
-
-      user.password = String(newPassword);
-      user.lastPasswordChange = now;
-      user.nextPasswordChangeAllowedAt = passwordCooldownMs ? new Date(nowMs + passwordCooldownMs) : null;
-      
-      user.passwordResetOTP = null;
-      user.passwordResetOTPExpiry = null;
-      user.passwordResetOTPAttempts = 0;
+      const otpError = await setPasswordWithOtp(user, 'change', otp, String(newPassword), {
+        lastPasswordChange: now,
+        nextPasswordChangeAllowedAt: passwordCooldownMs ? new Date(nowMs + passwordCooldownMs) : null,
+      });
+      if (otpError) return res.status(400).json({ message: otpError });
     }
-
-    await user.save();
 
     res.status(200).json({
       message: 'Credentials updated successfully',
@@ -629,13 +611,8 @@ const requestPasswordChangeOTP = async (req, res) => {
 
     const { passwordResetTemplate } = require('../emails/templates/passwordResetTemplate');
 
-    const otp = String(crypto.randomInt(0, 1_000_000)).padStart(6, '0');
-    user.passwordResetOTP = otp;
-    user.passwordResetOTPExpiry = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
-    user.passwordResetOTPAttempts = 0;
-    await user.save();
-
-    const { subject, html } = passwordResetTemplate(otp);
+    const otp = await issuePasswordOtp(user, 'change');
+    const { subject, html } = passwordResetTemplate(otp, 'change');
     await sendEmail({ to: user.email, subject, html, user });
 
     res.status(200).json({ message: 'OTP sent to your email.' });
@@ -1242,10 +1219,16 @@ const listRegistrationRequests = async (req, res) => {
       return res.status(400).json({ message: 'Invalid status filter' });
     }
 
-    const requests = await RegistrationRequest.find({
+    const scope = {
       department: req.user.department,
       status,
-    })
+    };
+    if (req.user.role === 'program_chair') {
+      if (!req.user.program) return res.status(403).json({ message: 'No program assigned.' });
+      scope.program = req.user.program;
+    }
+
+    const requests = await RegistrationRequest.find(scope)
       .select('-passwordHash')
       .populate('department', 'name code')
       .populate('program', 'name code department')
@@ -1270,6 +1253,11 @@ const approveRegistrationRequest = async (req, res) => {
     const request = await RegistrationRequest.findById(req.params.id).select('+passwordHash');
     if (!request) {
       return res.status(404).json({ message: 'Registration request not found' });
+    }
+
+    if (req.user.role === 'program_chair' &&
+        (!req.user.program || String(request.program) !== String(req.user.program))) {
+      return res.status(403).json({ message: 'You can only approve requests from your program' });
     }
 
     if (request.status !== 'pending') {
@@ -1369,6 +1357,11 @@ const rejectRegistrationRequest = async (req, res) => {
     const request = await RegistrationRequest.findById(req.params.id);
     if (!request) {
       return res.status(404).json({ message: 'Registration request not found' });
+    }
+
+    if (req.user.role === 'program_chair' &&
+        (!req.user.program || String(request.program) !== String(req.user.program))) {
+      return res.status(403).json({ message: 'You can only reject requests from your program' });
     }
 
     if (request.status !== 'pending') {

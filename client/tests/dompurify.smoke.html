@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<title>DOMPurify smoke test</title>
+<pre id="result" data-status="pending"></pre>
+<script src="../node_modules/dompurify/dist/purify.js"></script>
+<script>
+  const result = document.querySelector('#result');
+
+  try {
+    const [major, minor, patch] = DOMPurify.version.split('.').map(Number);
+    if (major < 3 || (major === 3 && minor < 5) || !Number.isInteger(patch)) {
+      throw new Error('DOMPurify 3.5.0 or later is required');
+    }
+
+    const options = { ALLOWED_TAGS: ['p', 'strong'], ALLOWED_ATTR: [] };
+    const allowed = DOMPurify.sanitize('<p><strong>Allowed formatting</strong></p>', options);
+    if (allowed !== '<p><strong>Allowed formatting</strong></p>') {
+      throw new Error('Allowed formatting was changed');
+    }
+
+    const restricted = DOMPurify.sanitize('<p class="custom"><span>Text</span></p>', options);
+    if (restricted !== '<p>Text</p>') {
+      throw new Error('Disallowed element or attribute survived');
+    }
+
+    result.dataset.status = 'passed';
+    result.textContent = `PASS: DOMPurify ${DOMPurify.version}, allowed formatting and denied markup`;
+  } catch (error) {
+    result.dataset.status = 'failed';
+    result.textContent = `FAIL: ${error.message}`;
+    throw error;
+  }
+</script>
+</html>

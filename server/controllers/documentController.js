@@ -46,6 +46,24 @@ async function getAccessibleProgramCodes(user) {
   return programs.map((p) => p.code.toUpperCase());
 }
 
+async function getDocumentReadFilter(user) {
+  if (user.role === 'dean') {
+    const programCodes = await getAccessibleProgramCodes(user);
+    return { program: { $in: [...programCodes, 'GENERAL'] } };
+  }
+
+  const isLearner = user.role === 'student' || user.role === 'alumni';
+  if (isLearner || user.role === 'program_chair') {
+    const programCode = await resolveProgramCode(user.program);
+    const filter = { program: { $in: [programCode, 'GENERAL'].filter(Boolean) } };
+    if (isLearner) filter.targetUser = { $in: [user.role, 'all'] };
+    return filter;
+  }
+
+  // Superadmins and professors can read documents from all programs.
+  return {};
+}
+
 /**
  * List documents with program-based access scoping and optional filters
  *
@@ -63,65 +81,15 @@ async function listDocuments(req, res) {
     const fileType = (req.query.fileType || '').trim().toLowerCase();
     const requestedProgram = (req.query.program || '').trim().toUpperCase();
 
-    const query = {};
-    const userRole = req.user.role;
-
-    if (userRole === 'student') {
-      let userProgramCode = null;
-      if (req.user.program) {
-        userProgramCode = await resolveProgramCode(req.user.program);
+    const query = await getDocumentReadFilter(req.user);
+    if (requestedProgram && !query.targetUser) {
+      if (query.program && !query.program.$in.includes(requestedProgram)) {
+        const message = req.user.role === 'dean'
+          ? 'Access denied: You can only view documents for programs under your department.'
+          : 'Access denied: You can only view documents for your program or GENERAL.';
+        return res.status(403).json({ message });
       }
-
-      if (userProgramCode) {
-        query.program = { $in: [userProgramCode, 'GENERAL'] };
-      } else {
-        query.program = 'GENERAL';
-      }
-      query.targetUser = { $in: ['student', 'all'] };
-    } else if (userRole === 'alumni') {
-      let userProgramCode = null;
-      if (req.user.program) {
-        userProgramCode = await resolveProgramCode(req.user.program);
-      }
-
-      if (userProgramCode) {
-        query.program = { $in: [userProgramCode, 'GENERAL'] };
-      } else {
-        query.program = 'GENERAL';
-      }
-      query.targetUser = { $in: ['alumni', 'all'] };
-    } else if (userRole === 'program_chair') {
-      let chairProgramCode = null;
-      if (req.user.program) {
-        chairProgramCode = await resolveProgramCode(req.user.program);
-      }
-
-      const allowedCodes = [chairProgramCode, 'GENERAL'].filter(Boolean);
-      query.program = { $in: allowedCodes };
-
-      if (requestedProgram) {
-        if (allowedCodes.includes(requestedProgram)) {
-          query.program = requestedProgram;
-        } else {
-          return res.status(403).json({ message: 'Access denied: You can only view documents for your program or GENERAL.' });
-        }
-      }
-    } else if (userRole === 'dean') {
-      const accessibleCodes = await getAccessibleProgramCodes(req.user);
-      const allowedCodes = [...accessibleCodes, 'GENERAL'];
-      query.program = { $in: allowedCodes };
-
-      if (requestedProgram) {
-        if (allowedCodes.includes(requestedProgram)) {
-          query.program = requestedProgram;
-        } else {
-          return res.status(403).json({ message: 'Access denied: You can only view documents for programs under your department.' });
-        }
-      }
-    } else if (userRole === 'super_admin' || userRole === 'professor') {
-      if (requestedProgram) {
-        query.program = requestedProgram;
-      }
+      query.program = requestedProgram;
     }
 
     // Search filter (title or original filename)
@@ -314,32 +282,14 @@ async function deleteDocument(req, res) {
 async function downloadDocument(req, res) {
   try {
     const { id } = req.params;
-    const document = await Document.findById(id);
+    const filter = await getDocumentReadFilter(req.user);
+    const document = await Document.findOne({ _id: id, ...filter });
 
     if (!document) {
+      if (await Document.exists({ _id: id })) {
+        return res.status(403).json({ message: 'Access denied: You do not have access to this document.' });
+      }
       return res.status(404).json({ message: 'Document not found.' });
-    }
-
-    // Role-based program access check for downloads
-    const userRole = req.user.role;
-    if (userRole === 'student' || userRole === 'alumni') {
-      let userProgramCode = null;
-      if (req.user.program) {
-        userProgramCode = await resolveProgramCode(req.user.program);
-      }
-      if (document.program !== 'GENERAL' && document.program !== userProgramCode) {
-        return res.status(403).json({ message: 'Access denied: You do not have access to this document.' });
-      }
-    } else if (userRole === 'program_chair') {
-      const chairProgramCode = await resolveProgramCode(req.user.program);
-      if (document.program !== 'GENERAL' && document.program !== chairProgramCode) {
-        return res.status(403).json({ message: 'Access denied: You do not have access to this document.' });
-      }
-    } else if (userRole === 'dean') {
-      const accessibleCodes = await getAccessibleProgramCodes(req.user);
-      if (document.program !== 'GENERAL' && !accessibleCodes.includes(document.program)) {
-        return res.status(403).json({ message: 'Access denied: You do not have access to this document.' });
-      }
     }
 
     // Fetch object stream from R2

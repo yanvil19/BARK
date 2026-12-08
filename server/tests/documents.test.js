@@ -5,6 +5,7 @@ const User = require('../models/User');
 const Department = require('../models/Department');
 const Program = require('../models/Program');
 const { createUserAndToken } = require('./helpers');
+const { getDocumentStreamFromR2 } = require('../services/documentStorageService');
 
 // Mock document storage service
 jest.mock('../services/documentStorageService', () => {
@@ -23,6 +24,9 @@ jest.mock('../services/documentStorageService', () => {
         mimeType: file.mimetype,
         fileSize: file.size || 1024,
       };
+    }),
+    getDocumentStreamFromR2: jest.fn().mockResolvedValue({
+      Body: { transformToByteArray: async () => Buffer.from('Sample PDF') },
     }),
     deleteDocumentFromR2: jest.fn().mockResolvedValue(),
   };
@@ -169,6 +173,40 @@ describe('Document Program-Based Access Scoping', () => {
 
       expect(res.status).toBe(200);
       expect(res.body.documents).toHaveLength(3);
+    });
+  });
+
+  describe('GET /api/documents/:id/download', () => {
+    it.each(['student', 'alumni'])('matches the library program and audience filters for %ss', async (role) => {
+      const otherAudience = role === 'student' ? 'alumni' : 'student';
+      const learner = await createUserAndToken({
+        role, email: 'download-learner@example.com', department: dept._id, program: csProgram._id,
+      });
+      const names = ['Own program and audience', 'Other audience in GENERAL', 'Other program'];
+      const documents = await Document.create([
+        { title: names[0], program: 'BSCS', targetUser: role },
+        { title: names[1], program: 'GENERAL', targetUser: otherAudience },
+        { title: names[2], program: 'BSCE', targetUser: role },
+      ].map((doc, index) => ({
+        originalFilename: 'sample.pdf', fileType: 'pdf', mimeType: 'application/pdf',
+        storageKey: `tests/document-${index}.pdf`, publicUrl: `https://example.test/${index}.pdf`,
+        uploadedBy: deanUser._id, ...doc,
+      })));
+      const authorization = `Bearer ${learner.token}`;
+      const list = await request(app).get('/api/documents').set('Authorization', authorization);
+      expect(list.status).toBe(200);
+      const listedIds = list.body.documents.map(({ _id }) => _id);
+      expect(listedIds).toContain(String(documents[0]._id));
+      expect(listedIds).not.toContain(String(documents[1]._id));
+      expect(listedIds).not.toContain(String(documents[2]._id));
+
+      for (const [index, document] of documents.entries()) {
+        const res = await request(app).get(`/api/documents/${document._id}/download`)
+          .set('Authorization', authorization);
+        expect(res.status).toBe(index === 0 ? 200 : 403);
+      }
+      expect(getDocumentStreamFromR2).toHaveBeenCalledTimes(1);
+      expect(getDocumentStreamFromR2).toHaveBeenCalledWith(documents[0].storageKey);
     });
   });
 
