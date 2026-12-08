@@ -42,3 +42,6 @@ server/uploads/*
 
 # Local-only admin seeding script
 server/scripts/seedSuperAdmin.js
+
+# Local PIA findings
+/PIA_Findings/
